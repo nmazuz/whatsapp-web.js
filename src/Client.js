@@ -133,6 +133,7 @@ class Client extends EventEmitter {
         if (!res) {
             throw 'auth timeout';
         }
+        await this.installCompat();
         await this.setDeviceName(
             this.options.deviceName,
             this.options.browserName,
@@ -1315,22 +1316,88 @@ class Client extends EventEmitter {
         });
     }
 
+    /**
+     * Compatibility shim for WhatsApp Web builds (Nov 2026+) that removed the
+     * `WAWebSocketModel` module. When it is missing, `require('WAWebSocketModel')`
+     * returns `{ Socket }` backed by `WAWebBackendEventBus`, so every existing
+     * `Socket.state / on / off / logout / reconnect` call keeps working.
+     * No-op on builds that still ship WAWebSocketModel.
+     */
+    async installCompat() {
+        await this.pupPage.evaluate(() => {
+            if (window.__wwebjsCompat) return;
+            window.__wwebjsCompat = true;
+            const origRequire = window.require;
+            let shim = null;
+            const getShim = () => {
+                if (shim) return shim;
+                const bus = origRequire('WAWebBackendEventBus')?.BackendEventBus;
+                if (!bus) return null;
+                const eventMap = {
+                    'change:state': 'set_socket_state',
+                    'change:hasSynced': 'open_socket_stream',
+                };
+                const wrapped = new Map();
+                const wrap = (evt, fn) =>
+                    evt === 'change:state'
+                        ? (state) => fn(null, state)
+                        : (...args) => fn(...args);
+                shim = {
+                    get state() {
+                        return bus.socketState;
+                    },
+                    get hasSynced() {
+                        return bus.isMainStreamReadyMd;
+                    },
+                    on(evt, fn) {
+                        const w = wrap(evt, fn);
+                        wrapped.set(fn, w);
+                        bus.on(eventMap[evt] || evt, w);
+                    },
+                    off(evt, fn) {
+                        bus.off(eventMap[evt] || evt, wrapped.get(fn) || fn);
+                        wrapped.delete(fn);
+                    },
+                    logout: () => bus.triggerLogout(),
+                    reconnect: () => bus.triggerReconnectSocket(),
+                    takeover: () => bus.triggerReconnectSocket(),
+                };
+                return shim;
+            };
+            window.require = function (name) {
+                const mod = origRequire.apply(this, arguments);
+                if (name === 'WAWebSocketModel' && !mod) {
+                    const s = getShim();
+                    if (s) return { Socket: s };
+                }
+                return mod;
+            };
+        });
+    }
+
     async setDeviceName(deviceName, browserName) {
-        (deviceName || browserName) &&
-            (await this.pupPage.evaluate(
+        if (!deviceName && !browserName) return;
+        // Best effort: WAWebMiscBrowserUtils was removed in newer WhatsApp Web
+        // builds. A missing module must never abort initialization (no QR).
+        await this.pupPage
+            .evaluate(
                 (deviceName, browserName) => {
-                    const func = window.require('WAWebMiscBrowserUtils').info;
-                    window.require('WAWebMiscBrowserUtils').info = () => {
+                    const mod = window.require('WAWebMiscBrowserUtils');
+                    if (!mod || typeof mod.info !== 'function') return false;
+                    const func = mod.info;
+                    mod.info = () => {
                         return {
                             ...func(),
                             ...(deviceName ? { os: deviceName } : {}),
                             ...(browserName ? { name: browserName } : {}),
                         };
                     };
+                    return true;
                 },
                 deviceName,
                 browserName,
-            ));
+            )
+            .catch(() => false);
     }
 
     /**
